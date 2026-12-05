@@ -201,6 +201,58 @@ fn is_audio_file(name: &str) -> bool {
     audio_mime_type(name).is_some()
 }
 
+fn natural_cmp(a: &str, b: &str) -> core::cmp::Ordering {
+    let mut a_bytes = a.as_bytes();
+    let mut b_bytes = b.as_bytes();
+
+    while !a_bytes.is_empty() && !b_bytes.is_empty() {
+        if a_bytes[0].is_ascii_digit() && b_bytes[0].is_ascii_digit() {
+            let a_end = a_bytes
+                .iter()
+                .position(|c| !c.is_ascii_digit())
+                .unwrap_or(a_bytes.len());
+            let b_end = b_bytes
+                .iter()
+                .position(|c| !c.is_ascii_digit())
+                .unwrap_or(b_bytes.len());
+
+            let a_num = &a_bytes[..a_end];
+            let b_num = &b_bytes[..b_end];
+
+            let a_sig = a_num
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&b""[..], |i| &a_num[i..]);
+            let b_sig = b_num
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&b""[..], |i| &b_num[i..]);
+
+            let cmp = a_sig
+                .len()
+                .cmp(&b_sig.len())
+                .then_with(|| a_sig.cmp(b_sig))
+                .then_with(|| a_num.len().cmp(&b_num.len()));
+            if cmp != core::cmp::Ordering::Equal {
+                return cmp;
+            }
+
+            a_bytes = &a_bytes[a_end..];
+            b_bytes = &b_bytes[b_end..];
+        } else {
+            match a_bytes[0].cmp(&b_bytes[0]) {
+                core::cmp::Ordering::Equal => {
+                    a_bytes = &a_bytes[1..];
+                    b_bytes = &b_bytes[1..];
+                }
+                non_eq => return non_eq,
+            }
+        }
+    }
+
+    a_bytes.len().cmp(&b_bytes.len())
+}
+
 fn list_subdirectories() -> std::io::Result<Vec<String>> {
     let mut dirs: Vec<String> = fs::read_dir(FILES_ROOT)?
         .filter_map(Result::ok)
@@ -209,14 +261,14 @@ fn list_subdirectories() -> std::io::Result<Vec<String>> {
             if !should_include_directory_name(&name) {
                 return None;
             }
-            let ty = entry.file_type().ok()?;
-            if !ty.is_dir() {
+            let meta = entry.metadata().ok()?;
+            if !meta.is_dir() {
                 return None;
             }
             Some(name)
         })
         .collect();
-    dirs.sort();
+    dirs.sort_by(|a, b| natural_cmp(a, b));
     Ok(dirs)
 }
 
@@ -239,8 +291,17 @@ fn list_audio_files_for_dir(dir: &str) -> std::io::Result<Vec<AudioFile>> {
             })
         })
         .collect();
-    files.sort_by(|a, b| a.name.cmp(&b.name));
+    files.sort_by(|a, b| natural_cmp(&a.name, &b.name));
     Ok(files)
+}
+
+fn classify_dir_read_error(kind: std::io::ErrorKind) -> (u16, &'static [u8]) {
+    match kind {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            (404, b"Directory not found")
+        }
+        _ => (500, b"Failed to read directory"),
+    }
 }
 
 fn first_header_value(headers: &Fields, name: &str) -> Option<String> {
@@ -343,7 +404,7 @@ enum Route {
 }
 
 fn parse_route(request_path: &str, base_path: &str, prefix_already_stripped: bool) -> Route {
-    if request_path == "/" {
+    if request_path.trim_matches('/').is_empty() {
         return Route::Index;
     }
 
@@ -551,12 +612,12 @@ pub fn build_media_url(
         return Err(UrlBuildError::EmptyBaseUrl);
     }
 
-    let trimmed_directory = directory.trim().trim_matches('/');
+    let trimmed_directory = directory.trim_matches('/');
     if trimmed_directory.is_empty() {
         return Err(UrlBuildError::EmptyDirectory);
     }
 
-    let trimmed_file_name = file_name.trim().trim_matches('/');
+    let trimmed_file_name = file_name.trim_matches('/');
     if trimmed_file_name.is_empty() {
         return Err(UrlBuildError::EmptyFileName);
     }
@@ -576,6 +637,16 @@ pub fn build_media_url(
 pub fn sort_files_lexical(files: &[String]) -> Vec<String> {
     let mut sorted = files.to_vec();
     sorted.sort();
+    sorted
+}
+
+/// Returns file names sorted in ascending natural (numeric-aware) order.
+///
+/// Unpadded chapter numbers such as `Chapter 2.mp3` sort before `Chapter 10.mp3`,
+/// while zero-padded names preserve their standard order.
+pub fn sort_files_natural(files: &[String]) -> Vec<String> {
+    let mut sorted = files.to_vec();
+    sorted.sort_by(|a, b| natural_cmp(a, b));
     sorted
 }
 
@@ -623,10 +694,10 @@ impl Guest for Component {
                     is_head,
                     response_out,
                 ),
-                Err(err) => send_response(
+                Err(_) => send_response(
                     500,
                     "text/plain; charset=utf-8",
-                    format!("Failed to read files root: {err}").as_bytes(),
+                    b"Failed to read files root",
                     is_head,
                     response_out,
                 ),
@@ -645,13 +716,16 @@ impl Guest for Component {
                         response_out,
                     )
                 }
-                Err(err) => send_response(
-                    404,
-                    "text/plain; charset=utf-8",
-                    format!("Directory not found: {err}").as_bytes(),
-                    is_head,
-                    response_out,
-                ),
+                Err(err) => {
+                    let (status, msg) = classify_dir_read_error(err.kind());
+                    send_response(
+                        status,
+                        "text/plain; charset=utf-8",
+                        msg,
+                        is_head,
+                        response_out,
+                    )
+                }
             },
             Route::InvalidDirectory => send_response(
                 400,
@@ -706,7 +780,10 @@ mod tests {
 
     #[test]
     fn rejects_empty_directory() {
-        let err = build_media_url("https://media.example.com", " / ", "chapter-01.mp3")
+        let err = build_media_url("https://media.example.com", "///", "chapter-01.mp3")
+            .expect_err("empty directory");
+        assert_eq!(err, UrlBuildError::EmptyDirectory);
+        let err = build_media_url("https://media.example.com", "", "chapter-01.mp3")
             .expect_err("empty directory");
         assert_eq!(err, UrlBuildError::EmptyDirectory);
     }
@@ -714,8 +791,25 @@ mod tests {
     #[test]
     fn rejects_empty_filename() {
         let err =
-            build_media_url("https://media.example.com", "A", " / ").expect_err("empty filename");
+            build_media_url("https://media.example.com", "A", "///").expect_err("empty filename");
         assert_eq!(err, UrlBuildError::EmptyFileName);
+        let err =
+            build_media_url("https://media.example.com", "A", "").expect_err("empty filename");
+        assert_eq!(err, UrlBuildError::EmptyFileName);
+    }
+
+    #[test]
+    fn preserves_leading_and_trailing_spaces_in_directory_and_filename() {
+        let url = build_media_url(
+            "https://media.example.com",
+            " Book A ",
+            " 01 - Intro.mp3 ",
+        )
+        .expect("valid URL parts");
+        assert_eq!(
+            url,
+            "https://media.example.com/%20Book%20A%20/%2001%20-%20Intro.mp3%20"
+        );
     }
 
     #[test]
@@ -958,6 +1052,8 @@ mod tests {
     fn routes_subpath_for_both_stripping_and_passthrough_proxies() {
         // Stripping nginx (e.g. proxy_pass http://127.0.0.1:3214/; + X-Forwarded-Prefix: /audiobooks)
         assert_eq!(parse_route("/", "/audiobooks", true), Route::Index);
+        assert_eq!(parse_route("//", "", false), Route::Index);
+        assert_eq!(parse_route("//", "/audiobooks", true), Route::Index);
         assert_eq!(
             parse_route("/Book%20A", "/audiobooks", true),
             Route::Directory(String::from("Book A"))
@@ -1110,6 +1206,69 @@ mod tests {
         assert_eq!(
             parse_allowed_method(&Method::Other(String::from("PURGE"))),
             None
+        );
+    }
+
+    #[test]
+    fn sorts_naturally_for_unpadded_and_padded_chapter_numbers() {
+        let unpadded = vec![
+            String::from("Chapter 10.mp3"),
+            String::from("Chapter 2.mp3"),
+            String::from("Chapter 1.mp3"),
+            String::from("Chapter 20.mp3"),
+        ];
+        assert_eq!(
+            sort_files_natural(&unpadded),
+            vec![
+                String::from("Chapter 1.mp3"),
+                String::from("Chapter 2.mp3"),
+                String::from("Chapter 10.mp3"),
+                String::from("Chapter 20.mp3"),
+            ]
+        );
+
+        let padded = vec![
+            String::from("02.mp3"),
+            String::from("10.mp3"),
+            String::from("01.mp3"),
+        ];
+        assert_eq!(
+            sort_files_natural(&padded),
+            vec![
+                String::from("01.mp3"),
+                String::from("02.mp3"),
+                String::from("10.mp3"),
+            ]
+        );
+
+        let huge = vec![
+            String::from("track-999999999999999999999999999999.mp3"),
+            String::from("track-100000000000000000000000000000.mp3"),
+            String::from("track-99999999999999999999999999999.mp3"),
+        ];
+        assert_eq!(
+            sort_files_natural(&huge),
+            vec![
+                String::from("track-99999999999999999999999999999.mp3"),
+                String::from("track-100000000000000000000000000000.mp3"),
+                String::from("track-999999999999999999999999999999.mp3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn classifies_directory_read_errors_into_404_and_500() {
+        assert_eq!(
+            classify_dir_read_error(std::io::ErrorKind::NotFound),
+            (404, &b"Directory not found"[..])
+        );
+        assert_eq!(
+            classify_dir_read_error(std::io::ErrorKind::NotADirectory),
+            (404, &b"Directory not found"[..])
+        );
+        assert_eq!(
+            classify_dir_read_error(std::io::ErrorKind::PermissionDenied),
+            (500, &b"Failed to read directory"[..])
         );
     }
 }

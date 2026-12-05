@@ -52,11 +52,18 @@ wasmtime serve \
 
 `-S cli` is required so the component can read environment variables.
 
-By default `wasmtime serve` listens on `0.0.0.0:8080`. To change the address:
+By default `wasmtime serve` listens on `0.0.0.0:8080`. To bind only to localhost (for example behind Nginx):
 
 ```bash
-wasmtime serve --addr 127.0.0.1:3000 --dir ./files::/files \
-  audio-book-server/target/wasm32-wasip2/release/audio-book-server.wasm
+wasmtime serve \
+  -S cli \
+  --addr 127.0.0.1:3000 \
+  --env MEDIA_BASE_URL=https://media.example.com \
+  --env PODCAST_TITLE="My Audio Book" \
+  --env PODCAST_LINK=https://example.com \
+  --env PODCAST_DESCRIPTION="Episode feed" \
+  --dir ./files::/files \
+  target/wasm32-wasip2/release/audio_book_server.wasm
 ```
 
 
@@ -68,7 +75,7 @@ Only `GET` and `HEAD` requests are accepted; all other HTTP methods return `405 
 
 Returns an RSS file in the style of a podcast with every audio file (`.mp3`, `.m4a`, `.m4b`, `.aac`, `.ogg`, `.opus`, `.flac`) in `/files/A/` sorted such that the first file in the list is the 'oldest' date in the RSS feed.  This allows podcast players to get all the audio files in order to play. Hidden files, dotfiles, and macOS `._*` sidecar files are ignored.
 
-Each RSS item includes `pubDate` and an `<enclosure>` with `url`, exact byte `length` (read from file metadata), and extension-matched MIME `type`. The start date is deterministically derived from the directory name relative to a fixed past anchor (`2025-01-01T00:00:00Z`) so `pubDate` values stay constant across requests; each subsequent lexically sorted file gets `+1 minute`.
+Each RSS item includes `pubDate` and an `<enclosure>` with `url`, exact byte `length` (read from file metadata), and extension-matched MIME `type`. The start date is deterministically derived from the directory name relative to a fixed past anchor (`2025-01-01T00:00:00Z`) so `pubDate` values stay constant across requests; files are sorted in natural (numeric-aware) order (e.g. `Chapter 2.mp3` before `Chapter 10.mp3`, as well as `02.mp3` before `10.mp3`), and each subsequent file gets `+1 minute`.
 
 If your audio files are served by Apache or Nginx, build enclosure URLs using a media base URL prefix:
 
