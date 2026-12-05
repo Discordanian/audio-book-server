@@ -44,7 +44,6 @@ wasmtime serve \
   --env PODCAST_TITLE="My Audio Book" \
   --env PODCAST_LINK=https://example.com \
   --env PODCAST_DESCRIPTION="Episode feed" \
-  --env RSS_SELF_URL=https://feed.example.com/files/A \
   --dir ./files::/files \
   target/wasm32-wasip2/release/audio_book_server.wasm
 ```
@@ -65,7 +64,7 @@ wasmtime serve --addr 127.0.0.1:3000 --dir ./files::/files \
 
 ### `GET /A`
 
-Returns an RSS file in the style of a podcast with every audio file in `/files/A/` sorted such that the first file in the list is the 'oldest' date in the RSS feed.  This allows podcast players to get all the audio files in order to play.
+Returns an RSS file in the style of a podcast with every audio file (`.mp3`, `.m4a`, `.m4b`, `.aac`, `.ogg`, `.opus`, `.flac`) in `/files/A/` sorted such that the first file in the list is the 'oldest' date in the RSS feed.  This allows podcast players to get all the audio files in order to play.
 
 Each RSS item includes `pubDate`. The start date is deterministically derived from the directory name and forced into the past; each subsequent lexically sorted file gets `+1 minute`.
 
@@ -90,9 +89,13 @@ Required environment variables:
 - `PODCAST_TITLE`
 - `PODCAST_LINK`
 - `PODCAST_DESCRIPTION`
-- `RSS_SELF_URL`
 
 If any required value is missing or empty, the server returns HTTP 500 with a configuration error.
+
+Optional subpath / reverse-proxy configuration:
+
+- `BASE_PATH`: optional URL prefix when mounted under a subpath (for example `BASE_PATH=/audiobooks`).
+- Reverse-proxy headers: `X-Forwarded-Prefix`, `X-Forwarded-Proto`, and `X-Forwarded-Host` (falling back to `Host`) are respected when building index links and `<atom:link rel="self">`.
 
 ```bash
 curl http://localhost:8080/A

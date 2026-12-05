@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, Utc};
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use wasi::exports::http::incoming_handler::Guest;
 use wasi::http::types::{
     Fields, IncomingRequest, OutgoingBody, OutgoingResponse, ResponseOutparam,
@@ -18,7 +18,10 @@ pub const MEDIA_BASE_URL_ENV: &str = "MEDIA_BASE_URL";
 pub const PODCAST_TITLE_ENV: &str = "PODCAST_TITLE";
 pub const PODCAST_LINK_ENV: &str = "PODCAST_LINK";
 pub const PODCAST_DESCRIPTION_ENV: &str = "PODCAST_DESCRIPTION";
+pub const BASE_PATH_ENV: &str = "BASE_PATH";
 pub const FILES_ROOT: &str = "/files";
+
+const MAX_WASI_STREAM_WRITE_BYTES: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum UrlBuildError {
@@ -33,6 +36,7 @@ pub struct CliOverrides {
     pub podcast_title: Option<String>,
     pub podcast_link: Option<String>,
     pub podcast_description: Option<String>,
+    pub base_path: Option<String>,
     pub print_config: bool,
 }
 
@@ -42,6 +46,7 @@ pub struct AppConfig {
     pub podcast_title: String,
     pub podcast_link: String,
     pub podcast_description: String,
+    pub base_path: String,
 }
 
 impl AppConfig {
@@ -51,8 +56,13 @@ impl AppConfig {
              - {MEDIA_BASE_URL_ENV}={}\n\
              - {PODCAST_TITLE_ENV}={}\n\
              - {PODCAST_LINK_ENV}={}\n\
-             - {PODCAST_DESCRIPTION_ENV}={}",
-            self.media_base_url, self.podcast_title, self.podcast_link, self.podcast_description,
+             - {PODCAST_DESCRIPTION_ENV}={}\n\
+             - {BASE_PATH_ENV}={}",
+            self.media_base_url,
+            self.podcast_title,
+            self.podcast_link,
+            self.podcast_description,
+            self.base_path,
         )
     }
 }
@@ -98,10 +108,32 @@ fn get_required_value(
     }
 }
 
+pub fn normalize_base_path(raw: &str) -> String {
+    let segments: Vec<&str> = raw
+        .trim()
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
+}
+
 pub fn load_config_from_sources(
     cli: &CliOverrides,
     get_env: impl Fn(&str) -> Option<String>,
 ) -> Result<AppConfig, ConfigError> {
+    let raw_base_path = cli
+        .base_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| get_env(BASE_PATH_ENV))
+        .unwrap_or_default();
+
     Ok(AppConfig {
         media_base_url: get_required_value(&cli.media_base_url, MEDIA_BASE_URL_ENV, &get_env)?,
         podcast_title: get_required_value(&cli.podcast_title, PODCAST_TITLE_ENV, &get_env)?,
@@ -111,6 +143,7 @@ pub fn load_config_from_sources(
             PODCAST_DESCRIPTION_ENV,
             &get_env,
         )?,
+        base_path: normalize_base_path(&raw_base_path),
     })
 }
 
@@ -127,13 +160,27 @@ fn xml_escape(input: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn is_audio_file(name: &str) -> bool {
+fn audio_mime_type(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".mp3")
-        || lower.ends_with(".m4a")
-        || lower.ends_with(".aac")
-        || lower.ends_with(".ogg")
-        || lower.ends_with(".flac")
+    if lower.ends_with(".mp3") {
+        Some("audio/mpeg")
+    } else if lower.ends_with(".m4a") || lower.ends_with(".m4b") {
+        Some("audio/mp4")
+    } else if lower.ends_with(".aac") {
+        Some("audio/aac")
+    } else if lower.ends_with(".ogg") {
+        Some("audio/ogg")
+    } else if lower.ends_with(".opus") {
+        Some("audio/opus")
+    } else if lower.ends_with(".flac") {
+        Some("audio/flac")
+    } else {
+        None
+    }
+}
+
+fn is_audio_file(name: &str) -> bool {
+    audio_mime_type(name).is_some()
 }
 
 fn list_subdirectories() -> std::io::Result<Vec<String>> {
@@ -172,22 +219,140 @@ fn list_audio_files_for_dir(dir: &str) -> std::io::Result<Vec<String>> {
     Ok(files)
 }
 
-fn self_url_from_request(request: &IncomingRequest) -> String {
-    let path = request.path_with_query().unwrap_or_else(|| "/".to_string());
-
-    let host = request
-        .headers()
-        .get("host")
+fn first_header_value(headers: &Fields, name: &str) -> Option<String> {
+    headers
+        .get(name)
         .into_iter()
-        .next()
-        .and_then(|v| String::from_utf8(v).ok())
-        .unwrap_or_default();
+        .find_map(|v| String::from_utf8(v).ok())
+        .and_then(|v| {
+            let first = v.split(',').next().unwrap_or("").trim();
+            if first.is_empty() {
+                None
+            } else {
+                Some(first.to_owned())
+            }
+        })
+}
 
+fn resolve_base_path(configured_base_path: &str, forwarded_prefix: Option<&str>) -> String {
+    let configured = normalize_base_path(configured_base_path);
+    if !configured.is_empty() {
+        configured
+    } else {
+        forwarded_prefix
+            .map(normalize_base_path)
+            .unwrap_or_default()
+    }
+}
+
+fn request_scheme(headers: &Fields) -> String {
+    if let Some(proto) = first_header_value(headers, "x-forwarded-proto") {
+        let lower = proto.to_ascii_lowercase();
+        if lower == "http" || lower == "https" {
+            return lower;
+        }
+    }
+    String::from("https")
+}
+
+fn request_host(request: &IncomingRequest, headers: &Fields) -> String {
+    first_header_value(headers, "x-forwarded-host")
+        .or_else(|| first_header_value(headers, "host"))
+        .or_else(|| {
+            request
+                .authority()
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty())
+        })
+        .unwrap_or_default()
+}
+
+fn build_self_url(scheme: &str, host: &str, base_path: &str, dir: &str) -> String {
+    let normalized_base = normalize_base_path(base_path);
+    let path = format!("{normalized_base}/{}", encode_path_segment(dir));
     if host.is_empty() {
         path
     } else {
-        format!("https://{host}{path}")
+        format!("{scheme}://{host}{path}")
     }
+}
+
+fn extract_request_path(path_with_query: Option<&str>) -> String {
+    let raw = path_with_query.unwrap_or("/");
+    let without_query = raw.split('?').next().unwrap_or("/");
+    if let Some(after_scheme) = without_query
+        .strip_prefix("https://")
+        .or_else(|| without_query.strip_prefix("http://"))
+    {
+        after_scheme
+            .find('/')
+            .map(|i| &after_scheme[i..])
+            .unwrap_or("/")
+            .to_owned()
+    } else if without_query.is_empty() {
+        "/".to_owned()
+    } else {
+        without_query.to_owned()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    Index,
+    Directory(String),
+    InvalidDirectory,
+    NotFound,
+}
+
+fn parse_route(request_path: &str, base_path: &str, prefix_already_stripped: bool) -> Route {
+    if request_path == "/" {
+        return Route::Index;
+    }
+
+    let effective_path = if !base_path.is_empty() {
+        let prefix_with_slash = format!("{base_path}/");
+        if let Some(rest) = request_path.strip_prefix(&prefix_with_slash) {
+            if rest.trim_matches('/').is_empty() {
+                return Route::Index;
+            }
+            format!("/{rest}")
+        } else if !prefix_already_stripped && request_path == base_path {
+            return Route::Index;
+        } else {
+            request_path.to_owned()
+        }
+    } else {
+        request_path.to_owned()
+    };
+
+    let Some(raw_segment) = effective_path
+        .strip_prefix('/')
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    else {
+        return Route::NotFound;
+    };
+
+    if raw_segment.contains('/') {
+        return Route::InvalidDirectory;
+    }
+
+    let Ok(decoded_cow) = percent_decode_str(raw_segment).decode_utf8() else {
+        return Route::InvalidDirectory;
+    };
+    let decoded = decoded_cow.into_owned();
+
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+    {
+        return Route::InvalidDirectory;
+    }
+
+    Route::Directory(decoded)
 }
 
 fn build_feed_xml(config: &AppConfig, dir: &str, files: &[String], self_url: &str) -> String {
@@ -206,13 +371,15 @@ fn build_feed_xml(config: &AppConfig, dir: &str, files: &[String], self_url: &st
     for (index, file) in files.iter().enumerate() {
         if let Ok(url) = build_media_url(&config.media_base_url, dir, file) {
             let pub_date = release_datetime_for_index(start_date, index);
+            let mime_type = audio_mime_type(file).unwrap_or("audio/mpeg");
             out.push_str("<item>\n");
             out.push_str(&format!("<title>{}</title>\n", xml_escape(file)));
             out.push_str(&format!("<guid>{}</guid>\n", xml_escape(&url)));
             out.push_str(&format!("<pubDate>{}</pubDate>\n", pub_date));
             out.push_str(&format!(
-                "<enclosure url=\"{}\" type=\"audio/mpeg\" />\n",
-                xml_escape(&url)
+                "<enclosure url=\"{}\" type=\"{}\" />\n",
+                xml_escape(&url),
+                mime_type
             ));
             out.push_str("</item>\n");
         }
@@ -243,18 +410,33 @@ fn stable_directory_hash(value: &str) -> u64 {
     hash
 }
 
-fn html_index_page(dirs: &[String]) -> String {
+fn html_index_page(dirs: &[String], base_path: &str) -> String {
+    let normalized_base = normalize_base_path(base_path);
     let mut out = String::from(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Audio Book Server</title></head><body><h1>Available feeds</h1><ul>",
     );
     for dir in dirs {
+        let href = format!("{normalized_base}/{}", encode_path_segment(dir));
+        let label = format!("{normalized_base}/{dir}");
         out.push_str(&format!(
-            "<li><a href=\"/{0}\">/{0}</a></li>",
-            xml_escape(dir)
+            "<li><a href=\"{}\">{}</a></li>",
+            xml_escape(&href),
+            xml_escape(&label)
         ));
     }
     out.push_str("</ul></body></html>");
     out
+}
+
+fn write_body_in_chunks<F, E>(body: &[u8], chunk_size: usize, mut write_chunk: F) -> Result<(), E>
+where
+    F: FnMut(&[u8]) -> Result<(), E>,
+{
+    let size = chunk_size.max(1);
+    for chunk in body.chunks(size) {
+        write_chunk(chunk)?;
+    }
+    Ok(())
 }
 
 fn send_response(status: u16, content_type: &str, body: &[u8], response_out: ResponseOutparam) {
@@ -265,7 +447,9 @@ fn send_response(status: u16, content_type: &str, body: &[u8], response_out: Res
     let response_body = response.body().expect("response body handle");
     ResponseOutparam::set(response_out, Ok(response));
     let stream = response_body.write().expect("response stream");
-    stream.blocking_write_and_flush(body).ok();
+    let _ = write_body_in_chunks(body, MAX_WASI_STREAM_WRITE_BYTES, |chunk| {
+        stream.blocking_write_and_flush(chunk)
+    });
     drop(stream);
     OutgoingBody::finish(response_body, None).ok();
 }
@@ -335,33 +519,22 @@ impl Guest for Component {
             }
         };
 
-        let self_url = self_url_from_request(&request);
-        let path = self_url
-            .split('?')
-            .next()
-            .map(|p| {
-                // strip the host portion if present, keeping only the path
-                if let Some(after_scheme) = p
-                    .strip_prefix("https://")
-                    .or_else(|| p.strip_prefix("http://"))
-                {
-                    after_scheme
-                        .find('/')
-                        .map(|i| &after_scheme[i..])
-                        .unwrap_or("/")
-                        .to_string()
-                } else {
-                    p.to_string()
-                }
-            })
-            .unwrap_or_else(|| "/".to_string());
+        let headers = request.headers();
+        let forwarded_prefix = first_header_value(&headers, "x-forwarded-prefix");
+        let prefix_already_stripped = forwarded_prefix
+            .as_deref()
+            .map(normalize_base_path)
+            .is_some_and(|p| !p.is_empty());
+        let base_path = resolve_base_path(&config.base_path, forwarded_prefix.as_deref());
+        let raw_path_with_query = request.path_with_query();
+        let request_path = extract_request_path(raw_path_with_query.as_deref());
 
-        if path == "/" {
-            match list_subdirectories() {
+        match parse_route(&request_path, &base_path, prefix_already_stripped) {
+            Route::Index => match list_subdirectories() {
                 Ok(dirs) => send_response(
                     200,
                     "text/html; charset=utf-8",
-                    html_index_page(&dirs).as_bytes(),
+                    html_index_page(&dirs, &base_path).as_bytes(),
                     response_out,
                 ),
                 Err(err) => send_response(
@@ -370,41 +543,37 @@ impl Guest for Component {
                     format!("Failed to read files root: {err}").as_bytes(),
                     response_out,
                 ),
-            }
-        } else if let Some(dir) = path
-            .strip_prefix('/')
-            .map(|s| s.trim_end_matches('/'))
-            .filter(|s| !s.is_empty())
-        {
-            if dir.contains('/') {
-                send_response(
-                    400,
-                    "text/plain; charset=utf-8",
-                    b"Invalid directory path",
-                    response_out,
-                )
-            } else {
-                match list_audio_files_for_dir(dir) {
-                    Ok(files) => {
-                        let sorted = sort_files_lexical(&files);
-                        let rss = build_feed_xml(&config, dir, &sorted, &self_url);
-                        send_response(
-                            200,
-                            "application/rss+xml; charset=utf-8",
-                            rss.as_bytes(),
-                            response_out,
-                        )
-                    }
-                    Err(err) => send_response(
-                        404,
-                        "text/plain; charset=utf-8",
-                        format!("Directory not found: {err}").as_bytes(),
+            },
+            Route::Directory(dir) => match list_audio_files_for_dir(&dir) {
+                Ok(files) => {
+                    let sorted = sort_files_lexical(&files);
+                    let scheme = request_scheme(&headers);
+                    let host = request_host(&request, &headers);
+                    let self_url = build_self_url(&scheme, &host, &base_path, &dir);
+                    let rss = build_feed_xml(&config, &dir, &sorted, &self_url);
+                    send_response(
+                        200,
+                        "application/rss+xml; charset=utf-8",
+                        rss.as_bytes(),
                         response_out,
-                    ),
+                    )
                 }
+                Err(err) => send_response(
+                    404,
+                    "text/plain; charset=utf-8",
+                    format!("Directory not found: {err}").as_bytes(),
+                    response_out,
+                ),
+            },
+            Route::InvalidDirectory => send_response(
+                400,
+                "text/plain; charset=utf-8",
+                b"Invalid directory path",
+                response_out,
+            ),
+            Route::NotFound => {
+                send_response(404, "text/plain; charset=utf-8", b"Not found", response_out)
             }
-        } else {
-            send_response(404, "text/plain; charset=utf-8", b"Not found", response_out)
         }
     }
 }
@@ -497,6 +666,7 @@ mod tests {
             podcast_title: Some(String::from("Override Title")),
             podcast_link: Some(String::from("https://override-site.example.com")),
             podcast_description: Some(String::from("Override description")),
+            base_path: Some(String::from("/audiobooks/")),
             print_config: false,
         };
         let cfg = load_config_from_sources(&cli, |_| Some(String::from("ignored")))
@@ -504,6 +674,7 @@ mod tests {
 
         assert_eq!(cfg.media_base_url, "https://override.example.com");
         assert_eq!(cfg.podcast_title, "Override Title");
+        assert_eq!(cfg.base_path, "/audiobooks");
     }
 
     #[test]
@@ -543,5 +714,232 @@ mod tests {
 
         let delta = d2 - d1;
         assert!(delta.num_seconds().abs() < 2);
+    }
+
+    fn sample_config() -> AppConfig {
+        AppConfig {
+            media_base_url: String::from("https://media.example.com"),
+            podcast_title: String::from("My Audio Book"),
+            podcast_link: String::from("https://example.com"),
+            podcast_description: String::from("An audio feed"),
+            base_path: String::new(),
+        }
+    }
+
+    #[test]
+    fn writes_large_feed_in_wasi_sized_chunks() {
+        let files: Vec<String> = (1..=45)
+            .map(|i| format!("chapter-{i:02}.mp3"))
+            .collect();
+        let rss = build_feed_xml(
+            &sample_config(),
+            "Long Book",
+            &files,
+            "https://babilonia/audiobooks/Long%20Book",
+        );
+        assert!(rss.len() > MAX_WASI_STREAM_WRITE_BYTES);
+
+        let mut written = Vec::new();
+        let mut chunk_count = 0usize;
+        write_body_in_chunks(rss.as_bytes(), MAX_WASI_STREAM_WRITE_BYTES, |chunk| {
+            if chunk.len() > MAX_WASI_STREAM_WRITE_BYTES {
+                return Err("chunk exceeds WASI 4096-byte limit");
+            }
+            chunk_count += 1;
+            written.extend_from_slice(chunk);
+            Ok(())
+        })
+        .expect("chunked write should succeed");
+
+        assert!(chunk_count > 1);
+        assert_eq!(written, rss.as_bytes());
+    }
+
+    #[test]
+    fn writes_empty_and_exact_boundary_bodies() {
+        let mut calls = 0usize;
+        write_body_in_chunks(b"", MAX_WASI_STREAM_WRITE_BYTES, |_| -> Result<(), ()> {
+            calls += 1;
+            Ok(())
+        })
+        .expect("empty body should succeed");
+        assert_eq!(calls, 0);
+
+        let exact = vec![b'x'; MAX_WASI_STREAM_WRITE_BYTES * 2];
+        let mut sizes = Vec::new();
+        write_body_in_chunks(&exact, MAX_WASI_STREAM_WRITE_BYTES, |chunk| -> Result<(), ()> {
+            sizes.push(chunk.len());
+            Ok(())
+        })
+        .expect("boundary body should succeed");
+        assert_eq!(
+            sizes,
+            vec![MAX_WASI_STREAM_WRITE_BYTES, MAX_WASI_STREAM_WRITE_BYTES]
+        );
+    }
+
+    #[test]
+    fn parses_percent_encoded_directory_names_with_spaces_and_special_chars() {
+        assert_eq!(
+            parse_route("/Book%20A", "", false),
+            Route::Directory(String::from("Book A"))
+        );
+        assert_eq!(
+            parse_route("/Harry%20Potter%20%26%20Stone", "/audiobooks", true),
+            Route::Directory(String::from("Harry Potter & Stone"))
+        );
+        let path_with_encoded_q = extract_request_path(Some("/Book%20%231%3F%20%28100%25%29?utm=1"));
+        assert_eq!(
+            parse_route(&path_with_encoded_q, "/audiobooks", true),
+            Route::Directory(String::from("Book #1? (100%)"))
+        );
+        assert_eq!(
+            parse_route("/Caf%C3%A9%20%2B%20Tea", "", false),
+            Route::Directory(String::from("Café + Tea"))
+        );
+        assert_eq!(
+            parse_route("/C++", "", false),
+            Route::Directory(String::from("C++"))
+        );
+    }
+
+    #[test]
+    fn rejects_traversal_and_encoded_slashes_in_directory_route() {
+        assert_eq!(parse_route("/A/B", "", false), Route::InvalidDirectory);
+        assert_eq!(parse_route("/A%2FB", "", false), Route::InvalidDirectory);
+        assert_eq!(parse_route("/..", "", false), Route::InvalidDirectory);
+        assert_eq!(parse_route("/%2e%2e", "", false), Route::InvalidDirectory);
+        assert_eq!(parse_route("/.", "", false), Route::InvalidDirectory);
+        assert_eq!(parse_route("/A%5CB", "", false), Route::InvalidDirectory);
+        assert_eq!(parse_route("/A%00B", "", false), Route::InvalidDirectory);
+        assert_eq!(parse_route("/%FF", "", false), Route::InvalidDirectory);
+    }
+
+    #[test]
+    fn index_page_encodes_href_and_escapes_html_with_base_path() {
+        let html = html_index_page(
+            &[String::from("Book 1 & 2"), String::from("What #1?")],
+            "/audiobooks",
+        );
+        assert!(html.contains(
+            "<li><a href=\"/audiobooks/Book%201%20%26%202\">/audiobooks/Book 1 &amp; 2</a></li>"
+        ));
+        assert!(html.contains(
+            "<li><a href=\"/audiobooks/What%20%231%3F\">/audiobooks/What #1?</a></li>"
+        ));
+
+        let root_html = html_index_page(&[String::from("A")], "");
+        assert!(root_html.contains("<li><a href=\"/A\">/A</a></li>"));
+    }
+
+    #[test]
+    fn normalizes_and_resolves_base_path() {
+        assert_eq!(normalize_base_path(""), "");
+        assert_eq!(normalize_base_path("/"), "");
+        assert_eq!(normalize_base_path("/audiobooks"), "/audiobooks");
+        assert_eq!(normalize_base_path("/audiobooks/"), "/audiobooks");
+        assert_eq!(normalize_base_path("audiobooks"), "/audiobooks");
+
+        assert_eq!(resolve_base_path("", Some("/audiobooks/")), "/audiobooks");
+        assert_eq!(
+            resolve_base_path("/custom", Some("/audiobooks")),
+            "/custom"
+        );
+        assert_eq!(resolve_base_path("", None), "");
+    }
+
+    #[test]
+    fn routes_subpath_for_both_stripping_and_passthrough_proxies() {
+        // Stripping nginx (e.g. proxy_pass http://127.0.0.1:3214/; + X-Forwarded-Prefix: /audiobooks)
+        assert_eq!(parse_route("/", "/audiobooks", true), Route::Index);
+        assert_eq!(
+            parse_route("/Book%20A", "/audiobooks", true),
+            Route::Directory(String::from("Book A"))
+        );
+        assert_eq!(
+            parse_route("/audiobooks", "/audiobooks", true),
+            Route::Directory(String::from("audiobooks"))
+        );
+
+        // Passthrough proxy (full URI forwarded with BASE_PATH=/audiobooks)
+        assert_eq!(parse_route("/audiobooks", "/audiobooks", false), Route::Index);
+        assert_eq!(
+            parse_route("/audiobooks/", "/audiobooks", false),
+            Route::Index
+        );
+        assert_eq!(
+            parse_route("/audiobooks/Book%20A", "/audiobooks", false),
+            Route::Directory(String::from("Book A"))
+        );
+    }
+
+    #[test]
+    fn builds_self_url_with_forwarded_proto_host_and_subpath() {
+        assert_eq!(
+            build_self_url("https", "babilonia", "/audiobooks", "Book 1 & 2"),
+            "https://babilonia/audiobooks/Book%201%20%26%202"
+        );
+        assert_eq!(
+            build_self_url("http", "babilonia", "/audiobooks", "A"),
+            "http://babilonia/audiobooks/A"
+        );
+        assert_eq!(
+            build_self_url("https", "feed.example.com", "", "A"),
+            "https://feed.example.com/A"
+        );
+
+        let self_url = build_self_url("https", "babilonia", "/audiobooks", "Book A");
+        let rss = build_feed_xml(
+            &sample_config(),
+            "Book A",
+            &[String::from("01.mp3")],
+            &self_url,
+        );
+        assert!(rss.contains(
+            "<atom:link href=\"https://babilonia/audiobooks/Book%20A\" rel=\"self\" type=\"application/rss+xml\"/>"
+        ));
+    }
+
+    #[test]
+    fn recognizes_all_supported_audio_extensions_including_m4b_and_opus() {
+        assert_eq!(audio_mime_type("chapter.mp3"), Some("audio/mpeg"));
+        assert_eq!(audio_mime_type("chapter.m4a"), Some("audio/mp4"));
+        assert_eq!(audio_mime_type("book.m4b"), Some("audio/mp4"));
+        assert_eq!(audio_mime_type("BOOK.M4B"), Some("audio/mp4"));
+        assert_eq!(audio_mime_type("track.aac"), Some("audio/aac"));
+        assert_eq!(audio_mime_type("track.ogg"), Some("audio/ogg"));
+        assert_eq!(audio_mime_type("track.opus"), Some("audio/opus"));
+        assert_eq!(audio_mime_type("TRACK.OPUS"), Some("audio/opus"));
+        assert_eq!(audio_mime_type("track.flac"), Some("audio/flac"));
+        assert_eq!(audio_mime_type("cover.jpg"), None);
+        assert_eq!(audio_mime_type("notes.txt"), None);
+
+        assert!(is_audio_file("book.m4b"));
+        assert!(is_audio_file("track.opus"));
+        assert!(!is_audio_file("cover.jpg"));
+    }
+
+    #[test]
+    fn feed_xml_sets_matching_enclosure_mime_types() {
+        let files = vec![
+            String::from("01.m4b"),
+            String::from("02.opus"),
+            String::from("03.mp3"),
+        ];
+        let rss = build_feed_xml(
+            &sample_config(),
+            "Mixed",
+            &files,
+            "https://babilonia/audiobooks/Mixed",
+        );
+        assert!(rss.contains(
+            "<enclosure url=\"https://media.example.com/Mixed/01.m4b\" type=\"audio/mp4\" />"
+        ));
+        assert!(rss.contains(
+            "<enclosure url=\"https://media.example.com/Mixed/02.opus\" type=\"audio/opus\" />"
+        ));
+        assert!(rss.contains(
+            "<enclosure url=\"https://media.example.com/Mixed/03.mp3\" type=\"audio/mpeg\" />"
+        ));
     }
 }
