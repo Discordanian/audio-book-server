@@ -62,11 +62,13 @@ wasmtime serve --addr 127.0.0.1:3000 --dir ./files::/files \
 
 ## API
 
-### `GET /A`
+Only `GET` and `HEAD` requests are accepted; all other HTTP methods return `405 Method Not Allowed` with `Allow: GET, HEAD`.
 
-Returns an RSS file in the style of a podcast with every audio file (`.mp3`, `.m4a`, `.m4b`, `.aac`, `.ogg`, `.opus`, `.flac`) in `/files/A/` sorted such that the first file in the list is the 'oldest' date in the RSS feed.  This allows podcast players to get all the audio files in order to play.
+### `GET /A` (and `HEAD /A`)
 
-Each RSS item includes `pubDate`. The start date is deterministically derived from the directory name and forced into the past; each subsequent lexically sorted file gets `+1 minute`.
+Returns an RSS file in the style of a podcast with every audio file (`.mp3`, `.m4a`, `.m4b`, `.aac`, `.ogg`, `.opus`, `.flac`) in `/files/A/` sorted such that the first file in the list is the 'oldest' date in the RSS feed.  This allows podcast players to get all the audio files in order to play. Hidden files, dotfiles, and macOS `._*` sidecar files are ignored.
+
+Each RSS item includes `pubDate` and an `<enclosure>` with `url`, exact byte `length` (read from file metadata), and extension-matched MIME `type`. The start date is deterministically derived from the directory name relative to a fixed past anchor (`2025-01-01T00:00:00Z`) so `pubDate` values stay constant across requests; each subsequent lexically sorted file gets `+1 minute`.
 
 If your audio files are served by Apache or Nginx, build enclosure URLs using a media base URL prefix:
 
@@ -101,8 +103,8 @@ Optional subpath / reverse-proxy configuration:
 curl http://localhost:8080/A
 ```
 
-### `GET /`
+### `GET /` (and `HEAD /`)
 
-Returns available routes.  Returns an HTML page with a list of all the subdirectories available in `/files`.
+Returns available routes.  Returns an HTML page with a list of all visible subdirectories available in `/files` (hidden dot-directories such as `.git` or `.stfolder` are excluded).
 
 
